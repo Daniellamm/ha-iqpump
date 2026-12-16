@@ -2,28 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
-import logging
+import math
 import time
 from typing import Any
 
 import aiohttp
 
 from .const import (
-    CONF_AUTH_TOKEN,
-    CONF_ID_TOKEN,
-    CONF_REFRESH_TOKEN,
-    CONF_USER_ID,
+    ALLDATA_CUSTOM_RPM,
+    ALLDATA_MOTOR_RPM,
+    ALLDATA_MOTOR_TEMP,
+    ALLDATA_MOTOR_WATTS,
+    ALLDATA_OPMODE,
+    ALLDATA_RPM_TARGET,
+    ALLDATA_RUNSTATE,
+    CONF_SERIAL,
     IAQUALINK_CONTROL_URL,
     IAQUALINK_DEVICES_URL,
+    OPMODE_CUSTOM,
+    OPMODE_SCHEDULE,
+    OPMODE_STOP,
+    PUMP_RPM_MAX,
+    PUMP_RPM_MIN,
     SUPPORTED_DEVICE_TYPE,
     TOKEN_REFRESH_BUFFER,
     ZODIAC_API_KEY,
     ZODIAC_LOGIN_URL,
 )
 
-_LOGGER = logging.getLogger(__name__)
 
 _CONTROL_HEADERS = {
     "api_key": ZODIAC_API_KEY,
@@ -32,230 +41,315 @@ _CONTROL_HEADERS = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Exception types
-# ---------------------------------------------------------------------------
-
 class IQPumpAuthError(Exception):
-    """Raised when authentication fails (bad credentials)."""
+    """Authentication or device access requires attention."""
+
+
+class _Unauthorized(IQPumpAuthError):
+    """Only an HTTP 401 permits bounded session recovery."""
 
 
 class IQPumpApiError(Exception):
-    """Raised when a non-auth API call fails."""
+    """Transport, protocol or command verification failure."""
 
 
 class IQPumpNoDeviceError(Exception):
-    """Raised when no i2d device is found on the account."""
+    """No supported device was found on this account."""
 
 
-# ---------------------------------------------------------------------------
-# API client
-# ---------------------------------------------------------------------------
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def account_id(value: Any) -> str:
+    """Normalize the existing API's integer/string ID without coercing nulls."""
+    if type(value) is int or (_text(value) and value == value.strip()):
+        return str(value)
+    raise IQPumpApiError("Missing or invalid account identifier")
+
+
+def measurement(value: Any) -> float | None:
+    """Never publish a placeholder, boolean or non-finite number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _validate_envelope(data: Any) -> None:
+    """Check failure markers before trusting either state or an echoed setting."""
+    if not isinstance(data, dict) or not data:
+        raise IQPumpApiError("Rejected or unrecognized pump response")
+    if any(data.get(k) is not None for k in ("error", "errors")):
+        raise IQPumpApiError("Pump reported a failure")
+    if "success" in data and data["success"] is not True:
+        raise IQPumpApiError("Pump reported an unsuccessful operation")
+    # A body status is optional. Treat unfamiliar codes conservatively.
+    if "status" in data:
+        code = data["status"]
+        if type(code) not in (str, int) or str(code) != "200":
+            raise IQPumpApiError("Pump returned an unsuccessful or unknown status")
+
+
+def _state(data: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(data.get("alldata"), dict) or not data["alldata"]:
+        raise IQPumpApiError("Missing pump state")
+    state = dict(data["alldata"])
+    if {"error", "errors", "success", "status"} & state.keys():
+        _validate_envelope(state)
+    motor = state.pop("motordata", {})
+    if not isinstance(motor, dict):
+        raise IQPumpApiError("Invalid motor data")
+    if {"error", "errors", "success"} & motor.keys():
+        _validate_envelope(motor)
+    for key, value in motor.items():
+        state[f"motordata_{key}"] = value
+    if not state.keys() & {
+        ALLDATA_RUNSTATE, ALLDATA_OPMODE, ALLDATA_CUSTOM_RPM, ALLDATA_RPM_TARGET,
+        ALLDATA_MOTOR_RPM, ALLDATA_MOTOR_WATTS, ALLDATA_MOTOR_TEMP,
+    }:
+        raise IQPumpApiError("No recognized pump fields")
+    return state
+
 
 class IQPumpApiClient:
-    """Async client for the Zodiac/iAqualink cloud API.
-
-    Authentication flow
-    -------------------
-    1. POST /users/v1/login with email + password → IdToken (JWT, ~1 hr)
-    2. All pump calls: POST /v2/devices/{serial}/control.json
-       Headers: api_key + Authorization: {IdToken} (no "Bearer" prefix)
-       Body:    {user_id, command, [value]}
-    3. When the IdToken expires, a full email+password re-login is required.
-       The Zodiac API does not support stateless token refresh.
-    """
+    """One serialized session per entry. Credentials and tokens stay separate."""
 
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
-        self._email: str = ""
-        self._password: str = ""
+        self._lock = asyncio.Lock()
+        self._email = ""
+        self._password = ""
+        self._serial: str | None = None
+        self.user_id: str | None = None
+        self._clear_session()
+
+    def _clear_session(self) -> None:
+        # Preserve the entry's identity pin even if its credentials are revoked.
         self._id_token: str | None = None
         self._refresh_token: str | None = None
         self._auth_token: str | None = None
-        self._user_id: str | None = None
-
-    # ------------------------------------------------------------------
-    # Token helpers
-    # ------------------------------------------------------------------
 
     @staticmethod
-    def _token_expires_soon(id_token: str, buffer_secs: int = TOKEN_REFRESH_BUFFER) -> bool:
-        """Return True if the JWT will expire within *buffer_secs* seconds."""
+    def _token_expires_soon(token: str, buffer_secs: int = TOKEN_REFRESH_BUFFER) -> bool:
+        """Use JWT expiry only as a refresh hint, never as proof of identity."""
         try:
-            payload = id_token.split(".")[1]
-            padding = "=" * (4 - len(payload) % 4)
-            claims = json.loads(base64.b64decode(payload + padding))
-            return float(claims["exp"]) - time.time() < buffer_secs
-        except Exception:  # noqa: BLE001
+            payload = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+            expiry = measurement(claims["exp"])
+            return expiry is None or expiry - time.time() <= buffer_secs
+        except (ValueError, IndexError, TypeError, KeyError):
             return True
 
-    def dump_tokens(self) -> dict[str, str]:
-        """Return current tokens for persistence in the config entry."""
-        return {
-            CONF_ID_TOKEN: self._id_token or "",
-            CONF_REFRESH_TOKEN: self._refresh_token or "",
-            CONF_AUTH_TOKEN: self._auth_token or "",
-            CONF_USER_ID: self._user_id or "",
-        }
+    async def _request(self, method, url: str, **kwargs: Any) -> Any:
+        try:
+            async with method(
+                url, **kwargs, raise_for_status=False, allow_redirects=False
+            ) as resp:
+                if resp.status == 401:
+                    self._clear_session()
+                    raise _Unauthorized("Authentication rejected")
+                if resp.status == 403:
+                    self._clear_session()
+                    raise IQPumpAuthError("Access denied by iAqualink")
+                if resp.status != 200:
+                    raise IQPumpApiError(f"iAqualink returned HTTP {resp.status}")
+                return await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError, LookupError):
+            # Neither a response body nor a URL with discovery credentials is safe to log.
+            raise IQPumpApiError("Request failed or returned unreadable JSON") from None
 
-    # ------------------------------------------------------------------
-    # Authentication
-    # ------------------------------------------------------------------
+    async def login(self, email: str, password: str) -> None:
+        """Start a fresh discovery session, retaining no previous refresh token."""
+        self._email, self._password = email, password
+        await self._authenticate(refresh=False)
 
-    async def login(self, email: str, password: str) -> dict[str, str]:
-        """Full login with email + password. Stores credentials for re-auth."""
-        self._email = email
-        self._password = password
-        return await self._do_auth({"api_key": ZODIAC_API_KEY, "email": email, "password": password})
-
-    async def refresh(self) -> dict[str, str]:
-        """Re-authenticate using refresh_token + email + password."""
-        if not self._refresh_token:
-            raise IQPumpAuthError("No refresh token — full re-login required")
-        return await self._do_auth({
+    async def _authenticate(self, *, refresh: bool) -> None:
+        previous = self._refresh_token if refresh else None
+        self._clear_session()
+        payload = {
             "api_key": ZODIAC_API_KEY,
             "email": self._email,
             "password": self._password,
-            "refresh_token": self._refresh_token,
-        })
-
-    async def _do_auth(self, payload: dict) -> dict[str, str]:
-        try:
-            async with self._session.post(
-                ZODIAC_LOGIN_URL,
-                json=payload,
-                raise_for_status=False,
-            ) as resp:
-                if resp.status == 401:
-                    raise IQPumpAuthError("Invalid email or password")
-                if resp.status != 200:
-                    text = await resp.text()
-                    raise IQPumpApiError(f"Login failed: HTTP {resp.status} — {text}")
-                data = await resp.json(content_type=None)
-        except aiohttp.ClientError as err:
-            raise IQPumpApiError(f"Network error during login: {err}") from err
-
-        oauth = data.get("userPoolOAuth", {})
+        }
+        if previous:
+            payload["refresh_token"] = previous
+        data = await self._request(self._session.post, ZODIAC_LOGIN_URL, json=payload)
+        _validate_envelope(data)
+        oauth = data.get("userPoolOAuth")
+        if not isinstance(oauth, dict) or not _text(oauth.get("IdToken")):
+            raise IQPumpApiError("Missing login token")
+        user_id = account_id(data.get("id"))
+        if self.user_id is not None and user_id != self.user_id:
+            raise IQPumpAuthError("The account does not match this entry")
+        auth = data.get("authentication_token")
+        if not previous and not _text(auth):
+            raise IQPumpApiError("Missing discovery token")
+        replacement = oauth.get("RefreshToken")
+        if replacement is not None and not _text(replacement):
+            raise IQPumpApiError("Invalid refresh token")
+        self.user_id = user_id
         self._id_token = oauth["IdToken"]
-        self._refresh_token = oauth.get("RefreshToken") or self._refresh_token
-        self._auth_token = data.get("authentication_token", "")
-        self._user_id = str(data.get("id", ""))
-        _LOGGER.debug("Authenticated; user_id=%s", self._user_id)
-        return self.dump_tokens()
-
-    async def ensure_authenticated(self) -> None:
-        """Refresh the token if missing or near expiry."""
-        if not self._id_token or self._token_expires_soon(self._id_token):
-            _LOGGER.debug("Token expired or expiring soon — refreshing")
-            if self._refresh_token and self._email and self._password:
-                await self.refresh()
-            elif self._email and self._password:
-                await self.login(self._email, self._password)
-            else:
-                raise IQPumpAuthError("Token expired and no credentials stored — re-login required")
-
-    # ------------------------------------------------------------------
-    # Device discovery
-    # ------------------------------------------------------------------
+        self._refresh_token = replacement or previous
+        self._auth_token = auth if _text(auth) else None
 
     async def get_devices(self) -> list[dict[str, Any]]:
-        """Return all i2d devices visible to this account."""
-        if not self._auth_token or not self._user_id:
-            raise IQPumpApiError("Not authenticated — call login() first")
-        params = {
-            "api_key": ZODIAC_API_KEY,
-            "authentication_token": self._auth_token,
-            "user_id": self._user_id,
-        }
-        try:
-            async with self._session.get(
-                IAQUALINK_DEVICES_URL,
-                params=params,
-                raise_for_status=False,
-            ) as resp:
-                if resp.status != 200:
-                    text = await resp.text()
-                    raise IQPumpApiError(f"Device list failed: HTTP {resp.status} — {text}")
-                devices: list[dict] = await resp.json(content_type=None)
-        except aiohttp.ClientError as err:
-            raise IQPumpApiError(f"Network error fetching devices: {err}") from err
-
-        i2d_devices = [d for d in devices if d.get("device_type") == SUPPORTED_DEVICE_TYPE]
-        _LOGGER.debug(
-            "Found %d i2d device(s): %s",
-            len(i2d_devices),
-            [d.get("serial_number") for d in i2d_devices],
+        """Return supported devices visible to a freshly authenticated account."""
+        if not self._auth_token or not self.user_id:
+            raise IQPumpApiError("Missing discovery credentials")
+        devices = await self._request(
+            self._session.get,
+            IAQUALINK_DEVICES_URL,
+            params={
+                "api_key": ZODIAC_API_KEY,
+                "authentication_token": self._auth_token,
+                "user_id": self.user_id,
+            },
         )
-        if not i2d_devices:
-            raise IQPumpNoDeviceError(
-                f"No {SUPPORTED_DEVICE_TYPE} device found on this account. "
-                "Ensure the iQPUMP01 is registered in the iAqualink app."
-            )
-        return i2d_devices
+        if isinstance(devices, dict):
+            _validate_envelope(devices)
+            devices = devices.get("devices")
+        if not isinstance(devices, list) or not all(isinstance(d, dict) for d in devices):
+            raise IQPumpApiError("Invalid device list")
+        if devices and not any(_text(d.get("device_type")) for d in devices):
+            raise IQPumpApiError("Unrecognized device list")
+        pumps = [d for d in devices if d.get("device_type") == SUPPORTED_DEVICE_TYPE]
+        if any(not _text(d.get(CONF_SERIAL)) for d in pumps):
+            raise IQPumpApiError("Invalid pump identifier")
+        if not pumps:
+            raise IQPumpNoDeviceError("No supported pump on this account")
+        return pumps
 
-    # ------------------------------------------------------------------
-    # Pump control — POST /v2/devices/{serial}/control.json
-    # ------------------------------------------------------------------
+    def configure(self, email: str, password: str, serial: str, expected_id: str | None) -> None:
+        """Bind a new runtime client to one entry before its first poll."""
+        self._email, self._password = email, password
+        self._serial, self.user_id = serial, expected_id
+        self._clear_session()
 
-    def _control_headers(self) -> dict[str, str]:
-        return {**_CONTROL_HEADERS, "Authorization": self._id_token or ""}
-
-    async def _control(self, serial: str, command: str, value: str | None = None) -> dict[str, Any]:
-        """Send a command to the pump and return the parsed JSON response."""
-        url = IAQUALINK_CONTROL_URL.format(serial=serial)
-        body: dict[str, Any] = {"user_id": self._user_id, "command": command}
-        if value is not None:
-            body["value"] = value
-
+    async def _ensure_authenticated(self, serial: str) -> None:
+        if not self._serial or self._serial != serial:
+            raise IQPumpAuthError("Pump does not match this entry")
+        if self._id_token and not self._token_expires_soon(self._id_token):
+            return
+        if self._refresh_token:
+            try:
+                await self._authenticate(refresh=True)
+                return
+            except _Unauthorized:
+                pass  # One full login, never another refresh of a rejected token.
         try:
-            async with self._session.post(
-                url,
-                headers=self._control_headers(),
-                json=body,
-                raise_for_status=False,
-            ) as resp:
-                if resp.status == 401:
-                    raise IQPumpAuthError("Pump API returned 401 — token expired")
-                if resp.status != 200:
-                    text = await resp.text()
-                    raise IQPumpApiError(f"Pump command failed: HTTP {resp.status} — {text}")
-                return await resp.json(content_type=None)
-        except aiohttp.ClientError as err:
-            raise IQPumpApiError(f"Network error sending pump command: {err}") from err
+            await self.login(self._email, self._password)
+            devices = await self.get_devices()
+            if not any(device[CONF_SERIAL] == serial for device in devices):
+                raise IQPumpAuthError("Account cannot access the configured pump")
+        except IQPumpNoDeviceError:
+            self._clear_session()
+            raise IQPumpAuthError("Account cannot access the configured pump") from None
+        except (Exception, asyncio.CancelledError):
+            # A cancelled or failed discovery must never leave a usable session.
+            self._clear_session()
+            raise
+
+    async def _control(
+        self, serial: str, command: str, value: str | None = None
+    ) -> dict[str, Any]:
+        body = {"user_id": self.user_id, "command": command}
+        if value is not None:
+            body["params"] = f"value={value}"
+        response = await self._request(
+            self._session.post,
+            IAQUALINK_CONTROL_URL.format(serial=serial),
+            headers={**_CONTROL_HEADERS, "Authorization": self._id_token},
+            json=body,
+        )
+        _validate_envelope(response)
+        return response
+
+    async def _read(self, serial: str) -> dict[str, Any]:
+        await self._ensure_authenticated(serial)
+        try:
+            response = await self._control(serial, "/alldata/read")
+        except _Unauthorized:
+            # A fresh login and one read retry are safe. No write enters this block.
+            await self._ensure_authenticated(serial)
+            response = await self._control(serial, "/alldata/read")
+        return _state(response)
 
     async def get_alldata(self, serial: str) -> dict[str, Any]:
-        """Read full pump state via /alldata/read. Returns flattened alldata dict."""
-        await self.ensure_authenticated()
-        response = await self._control(serial, "/alldata/read")
+        async with self._lock:
+            return await self._read(serial)
 
-        if response.get("status") == "500":
-            msg = response.get("error", {}).get("message", "Device offline")
-            raise IQPumpApiError(f"Pump reported error: {msg}")
+    async def _set_verified(
+        self, serial: str, command: str, field: str, value: str,
+        required_runstate: str | None = None,
+    ) -> dict[str, Any]:
+        """Serialize a state change and verify its result with a separate read."""
+        async with self._lock:
+            before = await self._read(serial)
+            if before.get(ALLDATA_RUNSTATE) not in ("on", "off"):
+                raise IQPumpApiError("Cannot confirm current pump state")
+            if field == ALLDATA_OPMODE:
+                if before.get(field) not in (OPMODE_CUSTOM, OPMODE_STOP, OPMODE_SCHEDULE):
+                    raise IQPumpApiError("Unknown operating mode")
+            else:
+                if before.get(ALLDATA_OPMODE) != OPMODE_CUSTOM:
+                    raise IQPumpApiError("Speed adjustments require custom mode")
+                if not _valid_rpm(before.get(field)):
+                    raise IQPumpApiError("Unknown speed setting")
+                lower = measurement(before.get("globalrpmmin", PUMP_RPM_MIN))
+                upper = measurement(before.get("globalrpmmax", PUMP_RPM_MAX))
+                if lower is None or upper is None or not lower <= int(value) <= upper:
+                    raise IQPumpApiError("Speed outside the reported pump limits")
+            if str(before[field]) == value:
+                if required_runstate and before[ALLDATA_RUNSTATE] != required_runstate:
+                    raise IQPumpApiError("Mode and run state disagree")
+                return before  # Already at target. Do not issue a redundant write.
 
-        # Flatten motordata sub-dict to top-level keys with "motordata_" prefix
-        alldata = dict(response.get("alldata", {}))
-        motor = alldata.pop("motordata", {})
-        for k, v in motor.items():
-            alldata[f"motordata_{k}"] = v
+            reply = await self._control(serial, command, value)
+            # i2d echoes the field as {operation: "write", value: "<n>"}.
+            # An HTTP status or matching post-state alone cannot confirm acceptance.
+            ack = reply.get(field)
+            _validate_envelope(ack)
+            if ack.get("operation") != "write" or str(ack.get("value")) != value:
+                raise IQPumpApiError("Pump did not acknowledge the requested setting")
+            if "alldata" in reply:
+                echo = _state(reply)
+                if field in echo and str(echo[field]) != value:
+                    raise IQPumpApiError("Pump response conflicts with the requested setting")
+                if ALLDATA_RUNSTATE in echo and echo[ALLDATA_RUNSTATE] not in ("on", "off"):
+                    raise IQPumpApiError("Unknown reported run state")
+            after = await self._read(serial)
+            if (
+                str(after.get(field)) != value
+                or after.get(ALLDATA_RUNSTATE) not in ("on", "off")
+                or (required_runstate and after[ALLDATA_RUNSTATE] != required_runstate)
+                or (field == ALLDATA_CUSTOM_RPM and after.get(ALLDATA_OPMODE) != OPMODE_CUSTOM)
+            ):
+                raise IQPumpApiError("Pump change could not be confirmed")
+            return after
 
-        _LOGGER.debug("alldata: %s", alldata)
-        return alldata
+    async def set_opmode(self, serial: str, value: str) -> dict[str, Any]:
+        if value not in (OPMODE_CUSTOM, OPMODE_STOP):
+            raise IQPumpApiError("Unsupported switch mode")
+        return await self._set_verified(
+            serial, "/opmode/write", ALLDATA_OPMODE, value,
+            "on" if value == OPMODE_CUSTOM else "off",
+        )
 
-    async def set_opmode(self, serial: str, value: str) -> None:
-        """Set pump operating mode: '0'=schedule, '1'=custom speed, '2'=stop."""
-        await self.ensure_authenticated()
-        await self._control(serial, "/opmode/write", value)
+    async def set_custom_rpm(self, serial: str, rpm: int) -> dict[str, Any]:
+        if type(rpm) is not int or not PUMP_RPM_MIN <= rpm <= PUMP_RPM_MAX:
+            raise IQPumpApiError("Invalid speed setting")
+        return await self._set_verified(
+            serial, "/customspeedrpm/write", ALLDATA_CUSTOM_RPM, str(rpm)
+        )
 
-    async def set_custom_rpm(self, serial: str, rpm: int) -> None:
-        """Set the custom speed RPM target."""
-        await self.ensure_authenticated()
-        await self._control(serial, "/customspeedrpm/write", str(rpm))
 
-    # ------------------------------------------------------------------
-    # Convenience state extractor
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def extract_pump_state(alldata: dict[str, Any]) -> dict[str, Any]:
-        """Return the alldata dict as-is (coordinator data is already flattened alldata)."""
-        return alldata
+def _valid_rpm(value: Any) -> bool:
+    return (
+        (type(value) is int or isinstance(value, str) and value.isascii() and value.isdigit())
+        and len(str(value)) <= 4
+        and PUMP_RPM_MIN <= int(value) <= PUMP_RPM_MAX
+    )

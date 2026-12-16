@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator
+import asyncio
+from collections.abc import Awaitable
 
-from .api import IQPumpApiClient
-from .const import DOMAIN, NAME
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+    UpdateFailed,
+)
+
+from .api import IQPumpApiClient, IQPumpApiError, IQPumpAuthError
+from .const import DOMAIN
 
 
 class IQPumpBaseEntity(CoordinatorEntity):
@@ -39,4 +47,21 @@ class IQPumpBaseEntity(CoordinatorEntity):
     @property
     def _pump(self) -> dict:
         """Return the flattened alldata dict from the latest coordinator data."""
+        if not self.coordinator.last_update_success:
+            return {}
         return self.coordinator.data or {}
+
+    async def _async_command(self, command: Awaitable[dict]) -> None:
+        """Publish verified readback only. A failed command has an unknown outcome."""
+        try:
+            snapshot = await command
+        except asyncio.CancelledError:
+            self.coordinator.async_set_update_error(UpdateFailed("Pump change interrupted"))
+            raise
+        except (IQPumpApiError, IQPumpAuthError) as err:
+            message = "Pump change unconfirmed. Check the pump state before retrying."
+            self.coordinator.async_set_update_error(UpdateFailed(message))
+            # Only the read path may recover automatically. A persistent 401
+            # on a scheduled poll enters Home Assistant's reauthentication flow.
+            raise HomeAssistantError(message) from err
+        self.coordinator.async_set_updated_data(snapshot)

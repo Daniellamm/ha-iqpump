@@ -8,15 +8,19 @@ from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import IQPumpApiClient, IQPumpApiError, IQPumpAuthError
+from .api import IQPumpApiClient, IQPumpApiError, IQPumpAuthError, account_id
 from .const import (
+    CONF_AUTH_TOKEN,
     CONF_EMAIL,
+    CONF_ID_TOKEN,
     CONF_PASSWORD,
+    CONF_REFRESH_TOKEN,
     CONF_SERIAL,
+    CONF_USER_ID,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
@@ -24,6 +28,27 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SWITCH, Platform.SENSOR, Platform.NUMBER]
+
+
+def pinned_user(entry: ConfigEntry) -> str | None:
+    """Check the original unique ID and any existing account pins."""
+    serial = entry.data.get(CONF_SERIAL)
+    if not isinstance(serial, str) or not serial.strip() or entry.unique_id != serial:
+        raise IQPumpAuthError("Invalid pump identity")
+    pins = {
+        account_id(value)
+        for value in (entry.data.get(CONF_USER_ID), entry.options.get(CONF_USER_ID))
+        if value is not None and value != ""
+    }
+    if len(pins) > 1:
+        raise IQPumpAuthError("Conflicting saved account identifiers")
+    return next(iter(pins), None)
+
+
+def clean_options(entry: ConfigEntry) -> dict:
+    """Keep unrelated options. Session tokens now live only in memory."""
+    session_keys = {CONF_ID_TOKEN, CONF_REFRESH_TOKEN, CONF_AUTH_TOKEN, CONF_USER_ID}
+    return {key: value for key, value in entry.options.items() if key not in session_keys}
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -34,31 +59,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     email = entry.data[CONF_EMAIL]
     password = entry.data[CONF_PASSWORD]
 
-    # Always seed credentials so ensure_authenticated() can re-auth mid-session.
-    # Restore any previously saved tokens so we can use refresh_token if available.
-    client._email = email
-    client._password = password
-    client._id_token = entry.options.get("id_token")
-    client._refresh_token = entry.options.get("refresh_token")
-    client._auth_token = entry.options.get("authentication_token")
-    client._user_id = entry.options.get("user_id")
-
-    try:
-        # ensure_authenticated() uses refresh_token+email+password if available,
-        # otherwise falls back to a full login. On first setup the token fields
-        # are all empty so it always does a full login.
-        await client.ensure_authenticated()
-    except IQPumpAuthError as err:
-        raise ConfigEntryAuthFailed(f"Authentication failed: {err}") from err
-    except IQPumpApiError as err:
-        raise ConfigEntryNotReady(f"Cannot connect to iAqualink cloud: {err}") from err
-
-    # Persist the fresh tokens
-    hass.config_entries.async_update_entry(
-        entry, options={**entry.options, **client.dump_tokens()}
-    )
-
     serial = entry.data[CONF_SERIAL]
+    try:
+        client.configure(email, password, serial, pinned_user(entry))
+    except (IQPumpApiError, IQPumpAuthError) as err:
+        raise ConfigEntryAuthFailed("Invalid saved pump or account identity") from err
 
     async def _async_update_data() -> dict:
         """Fetch latest pump alldata — called by the coordinator."""
@@ -69,22 +74,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except IQPumpApiError as err:
             raise UpdateFailed(f"Error fetching pump data: {err}") from err
 
-        # Persist updated tokens after every successful poll
-        hass.config_entries.async_update_entry(
-            entry, options={**entry.options, **client.dump_tokens()}
-        )
         return alldata
 
     coordinator = DataUpdateCoordinator(
         hass,
         _LOGGER,
-        name=f"{DOMAIN}_{serial}",
+        name=DOMAIN,
+        config_entry=entry,
         update_method=_async_update_data,
         update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
     )
 
     # Initial data fetch — raises ConfigEntryNotReady on failure
     await coordinator.async_config_entry_first_refresh()
+
+    # Never restore old session tokens, including after a rejected login.
+    # Migrate legacy options once, after verifying both account and pump.
+    options = clean_options(entry)
+    if options != entry.options or entry.data.get(CONF_USER_ID) != client.user_id:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_USER_ID: client.user_id}, options=options
+        )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
         "coordinator": coordinator,

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
@@ -19,8 +19,6 @@ from .const import (
     OPMODE_STOP,
 )
 from .entity_base import IQPumpBaseEntity
-
-_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -44,9 +42,8 @@ async def async_setup_entry(
 class IQPumpSwitch(IQPumpBaseEntity, SwitchEntity):
     """Controls pump power (on / off).
 
-    Turning on starts the pump in custom-speed mode (uses the Target RPM
-    set via the number entity). Turning off stops the pump immediately.
-    The pump's programmed schedule continues to run independently.
+    On requests custom-speed mode. Off requests stop mode.
+    Both require a matching controller echo and a confirmed state.
     """
 
     _attr_device_class = SwitchDeviceClass.SWITCH
@@ -60,16 +57,22 @@ class IQPumpSwitch(IQPumpBaseEntity, SwitchEntity):
     @property
     def is_on(self) -> bool | None:
         runstate = self._pump.get(ALLDATA_RUNSTATE)
-        if runstate is None:
-            return None
-        return runstate == "on"
+        if runstate == "on":
+            return True
+        if runstate == "off":
+            return False
+        return None
+
+    async def async_toggle(self, **kwargs: Any) -> None:
+        if self.is_on is None:
+            raise HomeAssistantError("Cannot toggle a pump with unknown state")
+        if self.is_on:
+            await self.async_turn_off(**kwargs)
+        else:
+            await self.async_turn_on(**kwargs)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        _LOGGER.debug("Turning pump ON (serial=%s)", self._serial)
-        await self._client.set_opmode(self._serial, OPMODE_CUSTOM)
-        await self.coordinator.async_request_refresh()
+        await self._async_command(self._client.set_opmode(self._serial, OPMODE_CUSTOM))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        _LOGGER.debug("Turning pump OFF (serial=%s)", self._serial)
-        await self._client.set_opmode(self._serial, OPMODE_STOP)
-        await self.coordinator.async_request_refresh()
+        await self._async_command(self._client.set_opmode(self._serial, OPMODE_STOP))

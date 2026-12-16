@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import logging
-from typing import Any
-
-from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
+from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import measurement
 from .const import (
     ALLDATA_CUSTOM_RPM,
     CONF_DEVICE_NAME,
@@ -19,8 +18,6 @@ from .const import (
     PUMP_RPM_MIN,
 )
 from .entity_base import IQPumpBaseEntity
-
-_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -44,9 +41,8 @@ async def async_setup_entry(
 class IQPumpSpeedNumber(IQPumpBaseEntity, NumberEntity):
     """Set the pump custom speed RPM.
 
-    This value is used when the pump switch is turned on (opmode=1 / custom
-    speed). The pump runs at this RPM until stopped or until the schedule
-    resumes.
+    The pump must already be in custom mode. Changing this setting does
+    not change the operating mode or any timers.
     """
 
     _attr_name = "Custom Speed RPM"
@@ -63,17 +59,13 @@ class IQPumpSpeedNumber(IQPumpBaseEntity, NumberEntity):
 
     @property
     def native_value(self) -> float | None:
-        value = self._pump.get(ALLDATA_CUSTOM_RPM)
-        if value is None:
+        value = measurement(self._pump.get(ALLDATA_CUSTOM_RPM))
+        if value is None or not PUMP_RPM_MIN <= value <= PUMP_RPM_MAX:
             return None
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
+        return value
 
     async def async_set_native_value(self, value: float) -> None:
-        rpm = int(round(value / 50) * 50)  # snap to 50-RPM increments
-        rpm = max(PUMP_RPM_MIN, min(PUMP_RPM_MAX, rpm))
-        _LOGGER.debug("Setting pump custom RPM to %d (serial=%s)", rpm, self._serial)
-        await self._client.set_custom_rpm(self._serial, rpm)
-        await self.coordinator.async_request_refresh()
+        rpm = measurement(value)
+        if rpm is None or not PUMP_RPM_MIN <= rpm <= PUMP_RPM_MAX or rpm % 50:
+            raise HomeAssistantError("Invalid custom speed or step")
+        await self._async_command(self._client.set_custom_rpm(self._serial, int(rpm)))

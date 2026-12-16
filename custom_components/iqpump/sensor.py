@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
-from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -17,6 +15,7 @@ from homeassistant.const import UnitOfPower, UnitOfTemperature, REVOLUTIONS_PER_
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import measurement
 from .const import (
     ALLDATA_MOTOR_RPM,
     ALLDATA_MOTOR_TEMP,
@@ -27,8 +26,6 @@ from .const import (
     DOMAIN,
 )
 from .entity_base import IQPumpBaseEntity
-
-_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -108,11 +105,5 @@ class IQPumpSensor(IQPumpBaseEntity, SensorEntity):
         self._attr_name = description.name
 
     @property
-    def native_value(self) -> Any:
-        value = self._pump.get(self.entity_description.alldata_key)
-        if value is None:
-            return None
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return value
+    def native_value(self) -> float | None:
+        return measurement(self._pump.get(self.entity_description.alldata_key))

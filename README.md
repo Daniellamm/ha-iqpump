@@ -13,14 +13,23 @@ A Home Assistant custom integration for the **Jandy iQPUMP01** Wi-Fi interface m
 | Pump Power | Switch | Turn the pump on or off |
 | Pump RPM | Sensor | Current motor speed in RPM |
 | Power Draw | Sensor | Real-time power consumption in watts |
-| Speed Preset | Sensor | Active speed preset (1–8) |
-| Target RPM | Number (slider) | Set desired RPM (600–3450, 50 RPM steps) |
+| Motor Temperature | Sensor | Reported motor temperature |
+| Target RPM | Sensor | Current target reported by the controller |
+| Custom Speed RPM | Number (slider) | Adjust speed in custom mode within the reported limits |
 
-The integration polls the Zodiac cloud every 30 seconds and handles token refresh automatically — no manual re-authentication needed.
+The integration polls every 30 seconds. If automatic recovery fails, reconnect with the original account. New sessions verify access to the configured pump. Session tokens stay in memory.
+
+### Command confirmation in 1.0.1
+
+Each change checks the current state, sends at most one write and requires the controller to echo the requested setting. A separate read must then confirm the change. A slow or unexpected reply can leave the outcome uncertain even if the pump changed. Check the actual state before retrying. A missing or unfamiliar run state appears as unknown.
+
+RPM changes require custom mode. The slider never changes operating mode or sets a timer. Remote writes are blocked in service mode. Use the controller for modes the integration does not support.
+
+The request format and write echo follow [the community i2d client](https://github.com/tkhduracell/ha-iaqualink-i2d/blob/main/custom_components/iaqualink_i2d/api.py) and [iQPump01 field notes](https://github.com/CLARENNE-Q/iaqualink_iqpump01/blob/main/docs/FIELD_NOTES.md). Firmware compatibility and readback timing remain unverified for this revision.
 
 ## Requirements
 
-- Home Assistant 2024.1.0 or later
+- Home Assistant 2024.12.0 or later for managed options flows
 - A Jandy iQPUMP01 registered and working in the **iAqualink** mobile app
 - Your iAqualink account credentials (email + password)
 
@@ -59,7 +68,7 @@ logger:
 
 ## Known Limitations & Field Name Verification
 
-The shadow API field names (`rpm`, `watts`, `speed`, `state`) are inferred from the specification and similar Zodiac device types. If any sensor shows `unavailable` after setup, enable debug logging and open an issue — paste the **full shadow response** from the log so the field mapping can be corrected.
+For a compatibility report, include the integration version, operation and sanitized field names or data types. Never share account details, credentials, serial numbers, raw API payloads or unredacted logs.
 
 ## Contributing
 
