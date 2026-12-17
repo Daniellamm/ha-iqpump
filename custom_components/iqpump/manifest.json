@@ -1,6 +1,7 @@
 {
   "domain": "iqpump",
   "name": "Jandy iQPUMP01",
+  "categories": ["water.pools_spas"],
   "codeowners": ["@Daniellamm"],
   "config_flow": true,
   "dependencies": ["frontend", "http", "websocket_api"],
