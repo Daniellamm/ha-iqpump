@@ -6,6 +6,7 @@ import asyncio
 import base64
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from enum import Enum
 import json
 import math
 import time
@@ -45,6 +46,17 @@ _CONTROL_HEADERS = {
     "user-agent": "okhttp/3.14.7",
     "Content-Type": "application/json",
 }
+
+
+class _Stage(Enum):
+    """Only these fixed labels can enter request diagnostics."""
+
+    LOGIN = "login"
+    REFRESH = "session refresh"
+    DISCOVERY = "pump discovery"
+    STATUS = "pump status read"
+    SCHEDULE = "schedule read"
+    WRITE = "control request"
 
 
 class IQPumpAuthError(Exception):
@@ -153,23 +165,33 @@ class IQPumpApiClient:
         except (ValueError, IndexError, TypeError, KeyError):
             return True
 
-    async def _request(self, method, url: str, **kwargs: Any) -> Any:
+    async def _request(self, method, url: str, *, stage: _Stage, **kwargs: Any) -> Any:
+        started = time.monotonic()
+
+        def failure(reason: str) -> str:
+            # Never interpolate a URL, payload, header, device ID or exception text.
+            elapsed = round((time.monotonic() - started) * 1000)
+            return f"iAquaLink {stage.value}: {reason} ({elapsed} ms)"
+
         try:
             async with method(
                 url, **kwargs, raise_for_status=False, allow_redirects=False
             ) as resp:
                 if resp.status == 401:
                     self._clear_session()
-                    raise _Unauthorized("Authentication rejected")
+                    raise _Unauthorized(failure("HTTP 401"))
                 if resp.status == 403:
                     self._clear_session()
-                    raise IQPumpAuthError("Access denied by iAqualink")
+                    raise IQPumpAuthError(failure("HTTP 403"))
                 if resp.status != 200:
-                    raise IQPumpApiError(f"iAqualink returned HTTP {resp.status}")
+                    raise IQPumpApiError(failure(f"HTTP {resp.status}"))
                 return await resp.json(content_type=None)
-        except (aiohttp.ClientError, TimeoutError, ValueError, LookupError):
-            # Neither a response body nor a URL with discovery credentials is safe to log.
-            raise IQPumpApiError("Request failed or returned unreadable JSON") from None
+        except TimeoutError:
+            raise IQPumpApiError(failure("timeout")) from None
+        except aiohttp.ClientError:
+            raise IQPumpApiError(failure("transport error")) from None
+        except (ValueError, LookupError):
+            raise IQPumpApiError(failure("unreadable response")) from None
 
     async def login(self, email: str, password: str) -> None:
         """Start a fresh discovery session, retaining no previous refresh token."""
@@ -186,7 +208,12 @@ class IQPumpApiClient:
         }
         if previous:
             payload["refresh_token"] = previous
-        data = await self._request(self._session.post, ZODIAC_LOGIN_URL, json=payload)
+        data = await self._request(
+            self._session.post,
+            ZODIAC_LOGIN_URL,
+            stage=_Stage.REFRESH if previous else _Stage.LOGIN,
+            json=payload,
+        )
         _validate_envelope(data)
         oauth = data.get("userPoolOAuth")
         if not isinstance(oauth, dict) or not _text(oauth.get("IdToken")):
@@ -212,6 +239,7 @@ class IQPumpApiClient:
         devices = await self._request(
             self._session.get,
             IAQUALINK_DEVICES_URL,
+            stage=_Stage.DISCOVERY,
             params={
                 "api_key": ZODIAC_API_KEY,
                 "authentication_token": self._auth_token,
@@ -274,10 +302,27 @@ class IQPumpApiClient:
         response = await self._request(
             self._session.post,
             IAQUALINK_CONTROL_URL.format(serial=serial),
+            stage={
+                "/alldata/read": _Stage.STATUS,
+                "/schedule/read": _Stage.SCHEDULE,
+            }.get(command, _Stage.WRITE),
             headers={**_CONTROL_HEADERS, "Authorization": self._id_token},
             json=body,
         )
-        _validate_envelope(response)
+        try:
+            _validate_envelope(response)
+        except IQPumpApiError:
+            # Distinguish a rejected device reply from an HTTP-level error.
+            # The envelope was already rejected by the existing validation.
+            if (
+                command == "/alldata/read"
+                and isinstance(response, dict)
+                and response.get("status") in (500, "500")
+            ):
+                raise IQPumpApiError(
+                    "iAquaLink pump status read: HTTP 200 with application status 500"
+                ) from None
+            raise
         return response
 
     async def _read(self, serial: str) -> dict[str, Any]:
