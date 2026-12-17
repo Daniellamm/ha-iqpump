@@ -27,7 +27,7 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SWITCH, Platform.SENSOR, Platform.NUMBER]
+PLATFORMS: list[Platform] = [Platform.SWITCH, Platform.SENSOR, Platform.NUMBER, Platform.BUTTON]
 
 
 def pinned_user(entry: ConfigEntry) -> str | None:
@@ -68,7 +68,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def _async_update_data() -> dict:
         """Fetch latest pump alldata — called by the coordinator."""
         try:
-            alldata = await client.get_alldata(serial)
+            alldata = await client.get_alldata(serial, with_schedule=True)
         except IQPumpAuthError as err:
             raise ConfigEntryAuthFailed(err) from err
         except IQPumpApiError as err:

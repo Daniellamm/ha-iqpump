@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import UTC, datetime
 import json
 import math
 import time
@@ -32,6 +33,9 @@ from .const import (
     ZODIAC_API_KEY,
     ZODIAC_LOGIN_URL,
 )
+from .schedule import Program, evaluate_schedule, parse_schedule
+
+SCHEDULE_INTERVAL = 15 * 60
 
 
 _CONTROL_HEADERS = {
@@ -125,6 +129,9 @@ class IQPumpApiClient:
         self._password = ""
         self._serial: str | None = None
         self.user_id: str | None = None
+        self._programs: tuple[Program, ...] = ()
+        self._schedule_due = 0.0
+        self.schedule: dict[str, Any] = {"read_status": "pending"}
         self._clear_session()
 
     def _clear_session(self) -> None:
@@ -227,6 +234,9 @@ class IQPumpApiClient:
         """Bind a new runtime client to one entry before its first poll."""
         self._email, self._password = email, password
         self._serial, self.user_id = serial, expected_id
+        self._programs = ()
+        self._schedule_due = 0.0
+        self.schedule = {"read_status": "pending"}
         self._clear_session()
 
     async def _ensure_authenticated(self, serial: str) -> None:
@@ -278,9 +288,55 @@ class IQPumpApiClient:
             response = await self._control(serial, "/alldata/read")
         return _state(response)
 
-    async def get_alldata(self, serial: str) -> dict[str, Any]:
+    async def _update_schedule(self, serial: str, zone: object) -> None:
+        """Read programs sparingly, inside the same authenticated polling lock.
+
+        A failed optional read invalidates the entire schedule, leaving the
+        successful motor poll intact. Never retry or cache a raw response.
+        """
+        if time.monotonic() >= self._schedule_due:
+            self._programs = ()
+            self.schedule = {"read_status": "read_failed"}
+            try:
+                async with asyncio.timeout(6):
+                    response = await self._control(serial, "/schedule/read")
+                result = response.get("schedule")
+                _validate_envelope(result)
+                if result.get("operation") != "read":
+                    raise IQPumpApiError("Unexpected schedule operation")
+                self._programs = parse_schedule(result.get("value"))
+            except (IQPumpApiError, IQPumpAuthError, TimeoutError):
+                # A real session rejection clears the session in _request.
+                # The next ordinary poll retains its normal reauth path.
+                pass
+            except ValueError:
+                self.schedule = {"read_status": "unsupported_format"}
+            else:
+                self.schedule = {
+                    "read_status": "ok",
+                    "fetched_at": datetime.now(UTC).isoformat(),
+                }
+            self._schedule_due = time.monotonic() + SCHEDULE_INTERVAL
+
+        if self._programs:
+            # ZoneInfo may load a timezone file. Keep that off HA's event loop.
+            view = await asyncio.to_thread(
+                evaluate_schedule, self._programs, datetime.now(UTC),
+                zone if isinstance(zone, str) else None,
+            )
+            self.schedule = {
+                "read_status": "ok",
+                "fetched_at": self.schedule["fetched_at"],
+                "timezone": zone if view["time_status"] != "timezone_unknown" else None,
+                **view,
+            }
+
+    async def get_alldata(self, serial: str, *, with_schedule: bool = False) -> dict[str, Any]:
         async with self._lock:
-            return await self._read(serial)
+            snapshot = await self._read(serial)
+            if with_schedule:
+                await self._update_schedule(serial, snapshot.get("timezone"))
+            return snapshot
 
     async def _set_verified(
         self, serial: str, command: str, field: str, value: str,
@@ -337,6 +393,12 @@ class IQPumpApiClient:
         return await self._set_verified(
             serial, "/opmode/write", ALLDATA_OPMODE, value,
             "on" if value == OPMODE_CUSTOM else "off",
+        )
+
+    async def return_to_schedule(self, serial: str) -> dict[str, Any]:
+        """Request Auto explicitly. A scheduled pump can be running or idle."""
+        return await self._set_verified(
+            serial, "/opmode/write", ALLDATA_OPMODE, OPMODE_SCHEDULE
         )
 
     async def set_custom_rpm(self, serial: str, rpm: int) -> dict[str, Any]:

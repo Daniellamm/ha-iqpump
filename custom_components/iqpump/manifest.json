@@ -1,7 +1,7 @@
 {
   "domain": "iqpump",
   "name": "Jandy iQPUMP01",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "documentation": "https://github.com/Daniellamm/ha-iqpump",
   "issue_tracker": "https://github.com/Daniellamm/ha-iqpump/issues",
   "requirements": [],

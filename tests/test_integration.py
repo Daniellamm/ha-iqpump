@@ -157,12 +157,12 @@ class CredentialTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_setup_ignores_cached_tokens_and_migrates_only_after_verified_read(self):
-        entry, hass = entry_and_hass(login(), DEVICES, state())
+        entry, hass = entry_and_hass(login(), DEVICES, state(), (503, {}))
         with patch.object(component, "DataUpdateCoordinator", side_effect=coordinator):
             await component.async_setup_entry(hass, entry)
         self.assertEqual(hass.session.calls[0][1], "login")
         self.assertNotIn("refresh_token", hass.session.calls[0][2]["json"])
-        self.assertEqual(hass.session.commands, [READ])
+        self.assertEqual(hass.session.commands, [READ, "/schedule/read"])
         hass.config_entries.async_update_entry.assert_called_once_with(
             entry, data={**entry.data, "user_id": "7"}, options={"keep": 1}
         )

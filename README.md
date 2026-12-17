@@ -16,8 +16,26 @@ A Home Assistant custom integration for the **Jandy iQPUMP01** Wi-Fi interface m
 | Motor Temperature | Sensor | Reported motor temperature |
 | Target RPM | Sensor | Current target reported by the controller |
 | Custom Speed RPM | Number (slider) | Adjust speed in custom mode within the reported limits |
+| Operating Mode | Sensor | Controller mode, independently of motor on/off and measured speed |
+| Pump Schedule | Sensor | Number of enabled programs, with the complete ordered program list in attributes |
+| Next Scheduled Start | Timestamp | Next planned program start, even during a manual override |
+| Return to Schedule | Button | Explicitly hand control back to the existing programs |
 
 The integration polls every 30 seconds. If automatic recovery fails, reconnect with the original account. New sessions verify access to the configured pump. Session tokens stay in memory.
+
+### Schedule support in 1.1.0
+
+Pump Power **On** requests Custom mode. **Off** requests Stop. **Return to Schedule** requests Auto and may start or stop the motor immediately. It checks the current mode, skips a redundant command and verifies the controller's reply and subsequent mode. No setup, refresh or schedule read changes the operating mode or edits a program.
+
+The integration reads the program list at startup and every 15 minutes. Normal polls recalculate planned times using the pump's reported time zone. A rejected or unrecognized list clears the previous schedule and leaves motor readings available. Check `read_status`, `fetched_at`, `timezone` and `time_status` on Pump Schedule. Program data and names are visible to users with access to this entity.
+
+- Each row in `programs` includes a one-based `slot`, `name`, `enabled`, `days`, `start`, `stop`, `rpm` and `in_window`. Overnight windows use the selected start day. Stop times are exclusive.
+- `in_window_slots` lists all matching planned windows. `next_slots` includes ties at the next start. Missing time zones and ambiguous clock changes can leave times unknown. A planned start does not guarantee a motor start, especially during overrides or overlapping windows.
+- Operating Mode exposes `reported_span` and `span_active` when supported. Span −1 means no active span. The controller's raw span index is kept separate from the displayed slot numbers.
+
+The [community i2d protocol reference](https://github.com/flz/iaqualink-py/blob/master/docs/reference/systems/i2d.md) describes the command envelope. The [April 2024 controller report](https://github.com/flz/iaqualink-py/issues/36) describes the Sunday-first weekly records. Compare the readings with iAquaLink before relying on them for a particular firmware.
+
+Run offline checks from the repository root with `python3 -B -m unittest discover -s tests`. To roll back, first confirm the intended mode in iAquaLink, then reinstall the previous component revision through HACS and restart Core. Reinstalling code cannot undo an equipment change.
 
 ### Command confirmation in 1.0.1
 

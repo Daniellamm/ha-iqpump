@@ -69,7 +69,7 @@ def _load():
          ConfigEntry=object)
     stub("homeassistant.core", HomeAssistant=object, callback=lambda fn: fn)
     stub("homeassistant.const", CONF_EMAIL="email", CONF_PASSWORD="password",
-         Platform=NS(SWITCH="switch", NUMBER="number", SENSOR="sensor"),
+         Platform=NS(SWITCH="switch", NUMBER="number", SENSOR="sensor", BUTTON="button"),
          UnitOfPower=NS(WATT="W"), UnitOfTemperature=NS(CELSIUS="C"),
          REVOLUTIONS_PER_MINUTE="rpm")
     stub("homeassistant.exceptions", ConfigEntryAuthFailed=AuthFailed,
@@ -79,18 +79,19 @@ def _load():
          DataUpdateCoordinator=Mock, UpdateFailed=PollFailed)
     stub("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
     stub("homeassistant.helpers.device_registry", DeviceInfo=dict)
+    stub("homeassistant.components.button", ButtonEntity=object)
     stub("homeassistant.components.switch", SwitchDeviceClass=NS(SWITCH="switch"),
          SwitchEntity=object)
     stub("homeassistant.components.number", NumberEntity=object, NumberMode=NS(SLIDER="slider"))
     stub("homeassistant.components.sensor", SensorEntity=object,
          SensorEntityDescription=Description, SensorStateClass=NS(MEASUREMENT="measurement"),
-         SensorDeviceClass=NS(POWER="power", TEMPERATURE="temperature"))
+         SensorDeviceClass=NS(POWER="power", TEMPERATURE="temperature", TIMESTAMP="timestamp"))
     package = stub("_offline_components")
     package.__path__ = [str(Path(__file__).resolve().parents[1] / "custom_components")]
     with patch.dict(sys.modules, modules):
         path = "_offline_components.iqpump"
         component = import_module(path)
-        for name in ("api", "config_flow", "switch", "sensor", "number"):
+        for name in ("api", "config_flow", "switch", "sensor", "number", "button"):
             import_module(f"{path}.{name}")
         # No real endpoint or shared application key should reach even a mock call.
         api = component.api
