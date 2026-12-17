@@ -65,6 +65,14 @@ def _load():
 
     stub("aiohttp", ClientError=ApiTransportError)
     stub("voluptuous", Schema=lambda x: x, Required=lambda x, **kw: x)
+    stub("probatio", Required=lambda x: x, Optional=lambda x: x)
+    stub("homeassistant.auth.permissions.const", POLICY_READ="read", POLICY_CONTROL="control")
+    stub("homeassistant.helpers.entity_registry", async_get=lambda hass: hass.registry)
+    stub("homeassistant.helpers.storage", Store=object)
+    stub("homeassistant.components.http", StaticPathConfig=lambda *args: args)
+    stub("homeassistant.components.frontend", add_extra_js_url=Mock())
+    stub("homeassistant.components.websocket_api", websocket_command=lambda schema: lambda f: f,
+         async_response=lambda f: f, async_register_command=Mock())
     stub("homeassistant.config_entries", ConfigFlow=ConfigFlow, OptionsFlow=object,
          ConfigEntry=object)
     stub("homeassistant.core", HomeAssistant=object, callback=lambda fn: fn)

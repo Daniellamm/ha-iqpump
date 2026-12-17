@@ -23,6 +23,23 @@ A Home Assistant custom integration for the **Jandy iQPUMP01** Wi-Fi interface m
 
 The integration polls every 30 seconds. If automatic recovery fails, reconnect with the original account. New sessions verify access to the configured pump. Session tokens stay in memory.
 
+### Edit the weekly schedule in 1.2.0
+
+Add the following card to a dashboard or pop-up. Replace the example entity with your Pump Schedule sensor. Restart Core after installation and refresh the browser to load the bundled card.
+
+```yaml
+type: custom:iqpump-schedule-editor
+entity: sensor.example_pump_schedule
+```
+
+The signed-in user needs read access to the schedule sensor and control permission for the matching pump power switch. Home Assistant checks both permissions on the server. Opening **Manage schedules** loads the current programs. Change the enabled switches, names, days, times or RPM and use **Review changes** to inspect the entire week. Programs that run past midnight use the day on which they start. Disable the final program to keep an inactive schedule.
+
+**Apply weekly schedule** replaces the program list and could change circulation immediately. The confirmation expires in three minutes. The integration reads the controller again, checks for changes to the schedule, operating mode or limits, and verifies a local backup before sending one write. It requires an acknowledgement and a separate matching readback. If confirmation fails, check iAquaLink before proceeding. The integration does not automatically repeat or reverse the write.
+
+The previous ten pre-save copies are kept in private Home Assistant storage per config entry. **Load backup** opens the latest copy as a draft for review. No automatic save occurs. A schedule backup contains times and program names. Protect Home Assistant backups accordingly.
+
+The [public i2d request example](https://github.com/flz/iaqualink-py/issues/36#issuecomment-2065378348) documents the schedule fields and write request. The tests use a simulated controller and cover denied access, overlaps, invalid values, concurrent changes and failed verification. A third-party app can still change the schedule between the preflight read and the write, and firmware may acknowledge writes differently.
+
 ### Schedule support in 1.1.0
 
 Pump Power **On** requests Custom mode. **Off** requests Stop. **Return to Schedule** requests Auto and may start or stop the motor immediately. It checks the current mode, skips a redundant command and verifies the controller's reply and subsequent mode. No setup, refresh or schedule read changes the operating mode or edits a program.

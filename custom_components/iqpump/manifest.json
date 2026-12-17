@@ -1,11 +1,11 @@
 {
   "domain": "iqpump",
   "name": "Jandy iQPUMP01",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "documentation": "https://github.com/Daniellamm/ha-iqpump",
   "issue_tracker": "https://github.com/Daniellamm/ha-iqpump/issues",
   "requirements": [],
-  "dependencies": [],
+  "dependencies": ["frontend", "http", "websocket_api"],
   "codeowners": ["@Daniellamm"],
   "iot_class": "cloud_polling",
   "config_flow": true

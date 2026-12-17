@@ -13,6 +13,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import IQPumpApiClient, IQPumpApiError, IQPumpAuthError, account_id
+from .editor_ws import register_editor
 from .const import (
     CONF_AUTH_TOKEN,
     CONF_EMAIL,
@@ -28,6 +29,12 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SWITCH, Platform.SENSOR, Platform.NUMBER, Platform.BUTTON]
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Register the dashboard editor once, independently of pump polling."""
+    await register_editor(hass)
+    return True
 
 
 def pinned_user(entry: ConfigEntry) -> str | None:

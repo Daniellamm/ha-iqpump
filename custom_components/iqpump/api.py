@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 import json
 import math
@@ -34,6 +35,7 @@ from .const import (
     ZODIAC_LOGIN_URL,
 )
 from .schedule import Program, evaluate_schedule, parse_schedule
+from .schedule_edit import editor_snapshot, validate_draft
 
 SCHEDULE_INTERVAL = 15 * 60
 
@@ -288,6 +290,22 @@ class IQPumpApiClient:
             response = await self._control(serial, "/alldata/read")
         return _state(response)
 
+    async def _read_programs(self, serial: str) -> tuple[str, tuple[Program, ...]]:
+        """Read a complete list from this authenticated pump, never a partial list."""
+        async with asyncio.timeout(8):
+            response = await self._control(serial, "/schedule/read")
+        result = response.get("schedule")
+        _validate_envelope(result)
+        if result.get("operation") != "read":
+            raise IQPumpApiError("Unexpected schedule operation")
+        value = result.get("value")
+        return value, parse_schedule(value)
+
+    def _invalidate_schedule(self) -> None:
+        self._programs = ()
+        self.schedule = {"read_status": "read_failed"}
+        self._schedule_due = 0.0
+
     async def _update_schedule(self, serial: str, zone: object) -> None:
         """Read programs sparingly, inside the same authenticated polling lock.
 
@@ -295,16 +313,9 @@ class IQPumpApiClient:
         successful motor poll intact. Never retry or cache a raw response.
         """
         if time.monotonic() >= self._schedule_due:
-            self._programs = ()
-            self.schedule = {"read_status": "read_failed"}
+            self._invalidate_schedule()
             try:
-                async with asyncio.timeout(6):
-                    response = await self._control(serial, "/schedule/read")
-                result = response.get("schedule")
-                _validate_envelope(result)
-                if result.get("operation") != "read":
-                    raise IQPumpApiError("Unexpected schedule operation")
-                self._programs = parse_schedule(result.get("value"))
+                _, self._programs = await self._read_programs(serial)
             except (IQPumpApiError, IQPumpAuthError, TimeoutError):
                 # A real session rejection clears the session in _request.
                 # The next ordinary poll retains its normal reauth path.
@@ -337,6 +348,55 @@ class IQPumpApiClient:
             if with_schedule:
                 await self._update_schedule(serial, snapshot.get("timezone"))
             return snapshot
+
+    async def get_editor(self, serial: str) -> dict:
+        """Start a new draft from a fresh read, independent of the 15-minute cache."""
+        async with self._lock:
+            state = await self._read(serial)
+            _, programs = await self._read_programs(serial)
+            return editor_snapshot(state, programs)
+
+    async def review_schedule(self, serial: str, revision: str, rows: list[dict]) -> None:
+        """Validate a draft against the latest controller data without writing."""
+        async with self._lock:
+            state = await self._read(serial)
+            _, original = await self._read_programs(serial)
+            validate_draft(state, original, revision, rows)
+
+    async def save_schedule(
+        self,
+        serial: str,
+        revision: str,
+        rows: list[dict],
+        backup: Callable[[str], Awaitable[None]],
+    ) -> dict:
+        """Replace the full list once. Fail closed on any uncertain acknowledgement."""
+        async with self._lock:
+            state = await self._read(serial)
+            old, original = await self._read_programs(serial)
+            proposed = validate_draft(state, original, revision, rows)
+            await backup(old)
+            self._invalidate_schedule()
+            try:
+                async with asyncio.timeout(12):
+                    reply = await self._control(serial, "/schedule/write", proposed)
+                ack = reply.get("schedule")
+                _validate_envelope(ack)
+                if ack.get("operation") != "write" or ack.get("value") != proposed:
+                    raise IQPumpApiError("Unrecognized schedule acknowledgement")
+                _, confirmed = await self._read_programs(serial)
+                if confirmed != parse_schedule(proposed):
+                    raise IQPumpApiError("Schedule readback did not match")
+            except (IQPumpApiError, IQPumpAuthError, ValueError, TimeoutError) as exc:
+                raise IQPumpApiError(
+                    "Schedule change unconfirmed. Check iAquaLink before making another change."
+                ) from exc
+            # Only the independently read programs can populate the cache.
+            self._programs = confirmed
+            self._schedule_due = time.monotonic() + SCHEDULE_INTERVAL
+            self.schedule = {"read_status": "ok", "fetched_at": datetime.now(UTC).isoformat()}
+            await self._update_schedule(serial, state.get("timezone"))
+            return {"verified": True}
 
     async def _set_verified(
         self, serial: str, command: str, field: str, value: str,
